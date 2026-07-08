@@ -1,0 +1,4 @@
+C:/Users/821653/Downloads/Tron_game/platform/zynq_fsbl/build/CMakeFiles/fsbl.elf.dir
+C:/Users/821653/Downloads/Tron_game/platform/zynq_fsbl/build/CMakeFiles/print_build_info.dir
+C:/Users/821653/Downloads/Tron_game/platform/zynq_fsbl/build/CMakeFiles/edit_cache.dir
+C:/Users/821653/Downloads/Tron_game/platform/zynq_fsbl/build/CMakeFiles/rebuild_cache.dir

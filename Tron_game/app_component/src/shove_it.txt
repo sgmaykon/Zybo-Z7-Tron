@@ -1,0 +1,356 @@
+#include <stdlib.h>
+#include <unistd.h>
+#include <locale.h>
+#include "display_ctrl/display_ctrl.h"
+#include "xgpio.h" 
+#include "constants.h"
+#include "stages/stages.h"
+#include "drawing.h"
+#include "xil_cache.h" // Essencial para a tela atualizar sem piscar!
+
+#define TAM_FILAS 20 // Mapa grande -> Sprite pequeno | Mapa pequeno -> Sprite gradne
+#define TAM_COLS  14
+
+struct PlayerData Player;
+struct MapaDados MapaInfo;
+
+int mapa_atual[TAM_FILAS][TAM_COLS] = {0};
+
+void findPlayer(int rows, int column, int matrix[TAM_FILAS][TAM_COLS]){
+    MapaInfo.qtd_targets = 0;
+    MapaInfo.box_certas = 0;
+
+    for(int i = 0; i < rows; i++){
+        for(int j = 0; j < column; j++){
+            if (matrix[i][j] == JOGADOR){
+                Player.y = i;
+                Player.x = j;
+            }
+            if(matrix[i][j] == TARGET || matrix[i][j] == CAIXA_TARGET){ 
+                MapaInfo.qtd_targets++;
+            }
+            if(matrix[i][j] == CAIXA_TARGET){
+                MapaInfo.box_certas++;
+            }
+        }
+    }
+}
+
+typedef struct {
+    bool valid;
+    int x_before, y_before;
+    bool sobre_target_before;
+    int direcao_anterior;
+    bool moveu_box;
+    int x_box_origem, y_box_origem;
+    int x_box_destino, y_box_destino;
+    bool box_origem_era_target;
+    bool box_destino_era_target;
+} MoveSnapshot;
+
+static MoveSnapshot LastMove = {0};
+
+void Move(int matriz[TAM_FILAS][TAM_COLS]){
+    int prox_x = Player.x + Player.movX; 
+    int prox_y = Player.y + Player.movY; 
+    
+    if (prox_x < 0 || prox_x >= TAM_COLS || prox_y < 0 || prox_y >= TAM_FILAS) {
+        Player.movX = 0; Player.movY = 0; 
+        return;
+    }
+
+    int prox_mov = matriz[prox_y][prox_x]; 
+
+    if (prox_mov == BORDA || prox_mov == FUNDO){
+        Player.movX = 0; Player.movY = 0;
+        return;
+    }
+
+    Player.x_before = Player.x;
+    Player.y_before = Player.y;
+    Player.Moveu_box = false;
+
+    // NOVO: prepara a animação deste movimento
+    Player.is_animating = true;
+    Player.box_is_animating = false;
+    Player.anim_timer = 0;
+
+    switch (prox_mov) {
+        case VAZIO: 
+            matriz[prox_y][prox_x] = JOGADOR; 
+            matriz[Player.y][Player.x] = Player.sobre_target ? TARGET : VAZIO; 
+            Player.sobre_target = false; 
+            Player.x = prox_x; Player.y = prox_y;
+            break;
+
+        case TARGET: 
+            matriz[prox_y][prox_x] = JOGADOR;  
+            matriz[Player.y][Player.x] = Player.sobre_target ? TARGET : VAZIO; 
+            Player.sobre_target = true;
+            Player.x = prox_x; Player.y = prox_y;
+            break;
+
+        case CAIXA: 
+        case CAIXA_TARGET: { 
+            int apos_x = prox_x + Player.movX; 
+            int apos_y = prox_y + Player.movY;
+            
+            if (apos_x < 0 || apos_x >= TAM_COLS || apos_y < 0 || apos_y >= TAM_FILAS) {
+                Player.movX = 0; Player.movY = 0;
+                return;
+            }
+
+            int celula_apos = matriz[apos_y][apos_x];
+            
+            if (celula_apos == CAIXA || celula_apos == BORDA || celula_apos == CAIXA_TARGET || celula_apos == FUNDO) {
+                Player.movX = 0; Player.movY = 0;
+                return;
+            }
+
+            bool origem_era_target = (prox_mov == CAIXA_TARGET);
+            Player.caixa_era_target = origem_era_target;
+
+            if (celula_apos == VAZIO) { 
+                matriz[apos_y][apos_x] = CAIXA; 
+                if (origem_era_target){
+                    MapaInfo.box_certas--;
+                }
+            } else if (celula_apos == TARGET) {
+                matriz[apos_y][apos_x] = CAIXA_TARGET;
+                if (!origem_era_target) MapaInfo.box_certas++; 
+            }
+
+            matriz[prox_y][prox_x] = JOGADOR; 
+            matriz[Player.y][Player.x] = Player.sobre_target ? TARGET : VAZIO;
+            Player.sobre_target = origem_era_target; 
+
+            Player.Moveu_box = true;
+            Player.x_box_before = prox_x; Player.y_box_before = prox_y;
+            Player.x_box_after  = apos_x; Player.y_box_after  = apos_y;
+            Player.x = prox_x; Player.y = prox_y;
+
+            Player.box_is_animating = true; // NOVO: agora a caixa desliza tb
+            break;
+        }
+    }
+
+    Player.steps++;
+    Player.movX = 0;
+    Player.movY = 0;
+    LastMove.valid = true; // NOVO: só depois de uma jogada válida dá pra voltar
+}
+
+void GoBack(int col, int matriz[][col]){
+    if (!LastMove.valid) return; // nada de válido pra desfazer ainda
+
+    int cur_x = Player.x; // onde o player está agora (origem da animação)
+    int cur_y = Player.y;
+
+    Player.is_animating = true;
+    Player.box_is_animating = false;
+    Player.anim_timer = 0;
+
+    // Pensando na situação de ter dois targets seguidos. Se eu estou voltando de um
+    // target para outro, não posso simplesmente mudar pra false, porque ele vai estar
+    // sobre outro target. Se a posição onde eu estive era target, então ainda tô sobre target.
+    matriz[Player.y][Player.x] = Player.sobre_target ? TARGET : VAZIO;
+    Player.sobre_target = (matriz[Player.y_before][Player.x_before] == TARGET);
+
+    if (Player.Moveu_box) {
+        // Onde a caixa estava? Recalcula o vetor de direção
+        int movy = Player.y - Player.y_before;
+        int movx = Player.x - Player.x_before;
+
+        int box_cur_y = Player.y_box_before + movy; // posição ATUAL da caixa (antes do undo)
+        int box_cur_x = Player.x_box_before + movx;
+
+        bool destino_era_target = (matriz[box_cur_y][box_cur_x] == CAIXA_TARGET);
+
+        // Duas situações: caixa normal ou target
+        matriz[Player.y_box_before][Player.x_box_before] = Player.caixa_era_target ? CAIXA_TARGET : CAIXA;
+        matriz[box_cur_y][box_cur_x] = destino_era_target ? TARGET : VAZIO;
+
+        // Mantém MapaInfo.box_certas coerente com o que o Move() fez na ida
+        if (Player.caixa_era_target && !destino_era_target) {
+            MapaInfo.box_certas++;
+        } else if (!Player.caixa_era_target && destino_era_target) {
+            MapaInfo.box_certas--;
+        }
+
+        // NOVO: prepara a animação da caixa deslizando de volta (box_cur -> posição restaurada)
+        Player.x_box_after  = Player.x_box_before;
+        Player.y_box_after  = Player.y_box_before;
+        Player.x_box_before = box_cur_x;
+        Player.y_box_before = box_cur_y;
+
+        Player.box_is_animating = true;
+    }
+
+    matriz[Player.y_before][Player.x_before] = JOGADOR; // volta o jogador para a posição anterior
+
+    Player.steps--;
+    Player.x = Player.x_before;
+    Player.y = Player.y_before;
+
+    // NOVO: prepara a animação do player deslizando de volta (cur -> posição anterior)
+    Player.x_before = cur_x;
+    Player.y_before = cur_y;
+
+    Player.Moveu_box = false;
+    LastMove.valid = false; // só desfaz 1 jogada; precisa de um Move() novo antes do próximo GoBack
+}
+
+const Fase* LoadLevel(int stage_index, int fase_index) {
+    if (fase_index >= game_stages[stage_index].total_fases) {
+        return NULL; 
+    }
+
+    const Fase *actual = &game_stages[stage_index].fases[fase_index];
+
+    // Limpa a matriz universal com zeros antes de carregar nova fase
+    for (int i = 0; i < TAM_FILAS; i++) {
+        for (int j = 0; j < TAM_COLS; j++) {
+            mapa_atual[i][j] = 0;
+        }
+    }
+
+    // Carrega os dados da fase na matriz universal
+    for (int i = 0; i < actual->linhas; i++) {
+        for (int j = 0; j < actual->colunas; j++) {
+            mapa_atual[i][j] = actual->dados[(i * actual->colunas) + j]; 
+        }
+    }
+    
+    findPlayer(actual->linhas, actual->colunas, mapa_atual);
+    return actual;
+}
+
+int main_game(u8 ** pFrames, DisplayCtrl dispCtrl){
+    int stage_index = 0;
+    int fase_index = 0;
+    const Fase *fase_atual;
+    XGpio GpioInputs; 
+    int Status2;
+    u32 BotoesLidos;
+    u32 SwitchesLidas;
+    int back_buffer_idx = 1;
+
+    Status2 = XGpio_Initialize(&GpioInputs, GPIO_INPUTS_DEVICE_ID);
+    if (Status2 != XST_SUCCESS) return XST_FAILURE;
+
+    XGpio_SetDataDirection(&GpioInputs, BUTTONS_CHANNEL, 0xFFFFFFFF);  
+    XGpio_SetDataDirection(&GpioInputs, SWITCHES_CHANNEL, 0xFFFFFFFF); 
+
+    fase_atual = LoadLevel(stage_index, fase_index);
+    if(fase_atual == NULL) return 0;
+
+    int sprite_size = fase_atual->is_big ? 24 : 16;
+    int zoom = GetSafeZoom(sprite_size, fase_atual->colunas, fase_atual->linhas);
+
+    DrawTiledBackground(pFrames[0], stage_index, fase_atual->is_big, zoom);
+    DrawTiledBackground(pFrames[1], stage_index, fase_atual->is_big, zoom);
+
+    bool botao_solto = true;
+    bool switch_solto = true;
+
+    while (1) {
+        u8* drawBuf = pFrames[back_buffer_idx];
+
+        BotoesLidos   = XGpio_DiscreteRead(&GpioInputs, BUTTONS_CHANNEL);
+        SwitchesLidas = XGpio_DiscreteRead(&GpioInputs, SWITCHES_CHANNEL);
+        bool moveu = false;
+
+        if (BotoesLidos == 0) {
+            botao_solto = true;
+        } else if (botao_solto) {
+            switch(BotoesLidos){
+                case KEY_UP:    Player.movX = 0; Player.movY = -1; Player.direcao = DIR_UP;    moveu = true; break;
+                case KEY_DOWN:  Player.movX = 0; Player.movY = 1;  Player.direcao = DIR_DOWN;  moveu = true; break;
+                case KEY_LEFT:  Player.movX = -1; Player.movY = 0; Player.direcao = DIR_LEFT;  moveu = true; break;
+                case KEY_RIGHT: Player.movX = 1; Player.movY = 0;  Player.direcao = DIR_RIGHT; moveu = true; break;
+            }
+            if (moveu) {
+                Move(mapa_atual);
+                botao_solto = false;
+            }
+        }
+
+        // GoBack: desfaz a última jogada quando as switches valerem 4
+        if (SwitchesLidas != 4) {
+            switch_solto = true;
+        } else if (switch_solto) {
+            GoBack(TAM_COLS, mapa_atual);
+            switch_solto = false;
+        }
+
+        if(SwitchesLidas !=8){
+            switch_solto = true;
+        } else if (switch_solto){
+            LoadLevel(stage_index,fase_index);
+            Player.steps = 0;
+            LastMove.valid = 0;
+            switch_solto = false;
+        }
+
+        if(SwitchesLidas !=1){
+            switch_solto = true;
+        } else if (switch_solto && BotoesLidos ==1){
+            fase_index = (fase_index +1)%10;
+            fase_atual = LoadLevel(stage_index, fase_index);
+            Player.steps = 0;
+            LastMove.valid = 0;
+            switch_solto = false;
+        }
+
+        if (MapaInfo.qtd_targets > 0 && MapaInfo.box_certas == MapaInfo.qtd_targets) {
+            fase_index++;
+            fase_atual = LoadLevel(stage_index, fase_index);
+            
+            if (fase_atual == NULL) {
+                stage_index++;
+                fase_index = 0;
+                fase_atual = LoadLevel(stage_index, fase_index);
+                if (fase_atual == NULL) {
+                    while(1);
+                }
+            }
+
+            sprite_size = fase_atual->is_big ? 24 : 16;
+            zoom = GetSafeZoom(sprite_size, fase_atual->colunas, fase_atual->linhas);
+
+            DrawTiledBackground(pFrames[0], stage_index, fase_atual->is_big, zoom);
+            DrawTiledBackground(pFrames[1], stage_index, fase_atual->is_big, zoom);
+
+        }
+
+        // Avança o timer de animação (deslize)
+        if (Player.is_animating) {
+            Player.anim_timer++;
+            if (Player.anim_timer >= ANIM_DURATION) {
+                Player.anim_timer = ANIM_DURATION;
+                Player.is_animating = false;
+                Player.box_is_animating = false; 
+            }
+        }
+        int t_256 = (Player.anim_timer * 256) / ANIM_DURATION;
+        if (t_256 > 256) t_256 = 256;
+
+        int zoom_size = sprite_size * zoom;
+        int offset_x = GAME_OFFSET_X + (GAME_WIDTH  - (fase_atual->colunas * zoom_size)) / 2;
+        int offset_y = GAME_OFFSET_Y + (GAME_HEIGHT - (fase_atual->linhas * zoom_size)) / 2;
+        
+        DrawMap(drawBuf, offset_x, offset_y, fase_atual->linhas, fase_atual->colunas, mapa_atual, stage_index, fase_atual->is_big, zoom, &Player);
+        DrawBox(drawBuf, offset_x, offset_y, mapa_atual, stage_index, fase_atual->is_big, &Player, zoom, t_256);
+        DrawPlayer(drawBuf, offset_x, offset_y, fase_atual->is_big, &Player, zoom, t_256);
+
+        // Atualiza a tela
+        Xil_DCacheFlushRange((UINTPTR)drawBuf, DEMO_MAX_FRAME);
+        DisplayChangeFrame(&dispCtrl, back_buffer_idx);
+        
+        // Alterna o buffer oculto para a próxima iteração
+        back_buffer_idx = (back_buffer_idx == 0) ? 1 : 0;
+
+        // Trava em ~60 FPS
+        usleep(16666); 
+    }
+}
